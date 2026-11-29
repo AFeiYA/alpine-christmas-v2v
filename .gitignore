@@ -1,0 +1,16 @@
+# Heavy binary media & caches stay on Google Drive (never pushed to Git)
+chunks/
+passes/
+audio/
+comfy_models_cache/
+outputs/
+final/
+
+# Old 3D render stills (replaced by photoreal_ref_*.png)
+style_refs/still_*.png
+
+# Python / OS / Jupyter noise
+__pycache__/
+*.pyc
+.DS_Store
+.ipynb_checkpoints/
