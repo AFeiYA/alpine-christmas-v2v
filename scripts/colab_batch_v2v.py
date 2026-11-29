@@ -30,12 +30,26 @@ DEFAULT_WORKFLOW = PACK_DIR / "workflows" / "wan_vace_depth_v2v_api.json"
 DEFAULT_OUTPUTS = PACK_DIR / "outputs"
 
 MODEL_TIERS = {
+    "14b_q5_gguf": {
+        "loader": "UnetLoaderGGUF",
+        "unet_name": "Wan2.1_14B_VACE-Q5_K_M.gguf",
+        "weight_dtype": None,
+        "steps": 20,
+    },
+    "14b_q4_gguf": {
+        "loader": "UnetLoaderGGUF",
+        "unet_name": "Wan2.1_14B_VACE-Q4_K_M.gguf",
+        "weight_dtype": None,
+        "steps": 20,
+    },
     "14b_fp8": {
+        "loader": "UNETLoader",
         "unet_name": "wan2.1_vace_14B_fp16.safetensors",
         "weight_dtype": "fp8_e4m3fn_fast",
         "steps": 24,
     },
     "1.3b": {
+        "loader": "UNETLoader",
         "unet_name": "wan2.1_vace_1.3B_fp16.safetensors",
         "weight_dtype": "default",
         "steps": 22,
@@ -50,9 +64,13 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
     ap.add_argument("--workflow", type=Path, default=DEFAULT_WORKFLOW)
     ap.add_argument("--outputs-dir", type=Path, default=DEFAULT_OUTPUTS)
-    ap.add_argument("--model-tier", choices=list(MODEL_TIERS.keys()), default="14b_fp8")
-    ap.add_argument("--control-source", choices=["depth", "rgb_depth_blend"], default="depth")
-    ap.add_argument("--vace-strength", type=float, default=0.68)
+    ap.add_argument("--model-tier", choices=list(MODEL_TIERS.keys()), default="14b_q5_gguf")
+    ap.add_argument(
+        "--control-source",
+        choices=["gray_beat", "depth_emit", "depth", "rgb_depth_blend"],
+        default="gray_beat",
+    )
+    ap.add_argument("--vace-strength", type=float, default=0.72)
     ap.add_argument("--steps", type=int, default=0, help="Override sampler steps (0 = tier default)")
     ap.add_argument("--cfg", type=float, default=5.5)
     ap.add_argument("--only-chunk", type=int, default=-1, help="Run a single chunk (e.g. 0 for 5s Phase A test)")
@@ -105,11 +123,80 @@ def _extract_last_frame(video_path: Path, out_png: Path) -> None:
     )
 
 
-def _prepare_control_video(rgb_path: Path, depth_path: Path, dst_path: Path, mode: str) -> None:
+def _prepare_control_video(
+    rgb_path: Path,
+    depth_path: Path,
+    emit_path: Path,
+    ch: dict,
+    dst_path: Path,
+    mode: str,
+) -> None:
     if mode == "depth":
         shutil.copy2(depth_path, dst_path)
         return
-    # Blend 70% structural depth + 30% luminance/light ignition from RGB driver so VACE sees beat-synced bulbs
+    if mode == "gray_beat":
+        # Official Wan 2.1 VACE grayscale luminance control:
+        # 100% preserves exact millisecond beat-synced lamp/window/bulb ignition & shadows,
+        # strips 100% of flat 3D colors, and lightly softens low-poly facets so 14B paints photoreal textures.
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(rgb_path),
+                "-vf",
+                "format=gray,gblur=sigma=0.8,format=yuv420p",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "14",
+                "-pix_fmt",
+                "yuv420p",
+                str(dst_path),
+            ],
+            check=True,
+        )
+        return
+    if mode == "depth_emit":
+        t_start = float(ch["t_start"])
+        dur = float(ch["t_end"]) - t_start + 0.10
+        w, h, nf, fps = int(ch["width"]), int(ch["height"]), int(ch["num_frames"]), int(ch["fps"])
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                str(depth_path),
+                "-ss",
+                f"{t_start:.4f}",
+                "-t",
+                f"{dur:.4f}",
+                "-i",
+                str(emit_path),
+                "-filter_complex",
+                f"[0:v]format=gbrp,lutrgb=r='val*0.50':g='val*0.54':b='val*0.62'[d];"
+                f"[1:v]fps={fps},scale={w}:{h}:flags=bilinear,format=gbrp[e];"
+                f"[d][e]blend=all_mode=screen,format=yuv420p[v]",
+                "-map",
+                "[v]",
+                "-frames:v",
+                str(nf),
+                "-c:v",
+                "libx264",
+                "-crf",
+                "14",
+                "-pix_fmt",
+                "yuv420p",
+                str(dst_path),
+            ],
+            check=True,
+        )
+        return
+    # Blend 70% structural depth + 30% luminance/light ignition from RGB driver
     subprocess.run(
         [
             "ffmpeg",
@@ -179,11 +266,13 @@ def main() -> None:
         _prepare_control_video(
             PACK_DIR / ch["rgb_file"],
             PACK_DIR / ch["depth_file"],
+            PACK_DIR / manifest["emit_pass_file"],
+            ch,
             ctrl_dst,
             args.control_source,
         )
 
-        # 2. Stage continuity reference frame (last frame of chunk cid-1, else chunk's Cycles style ref)
+        # 2. Stage continuity reference frame (last frame of chunk cid-1, else chunk's photoreal style ref)
         ref_name = f"v2v_ref_{cid:02d}.png"
         ref_dst = args.comfy_input_dir / ref_name
         prev_ai = args.outputs_dir / f"chunk_{cid - 1:02d}_ai.mp4"
@@ -193,10 +282,22 @@ def main() -> None:
             ref_src = PACK_DIR / ch["init_ref_still"]
             shutil.copy2(ref_src, ref_dst)
 
-        # 3. Patch API workflow
+        # 3. Patch API workflow (auto-switch UNETLoader vs UnetLoaderGGUF)
         wf = copy.deepcopy(base_wf)
-        wf["1"]["inputs"]["unet_name"] = tier["unet_name"]
-        wf["1"]["inputs"]["weight_dtype"] = tier["weight_dtype"]
+        if tier["loader"] == "UnetLoaderGGUF":
+            wf["1"] = {
+                "class_type": "UnetLoaderGGUF",
+                "inputs": {
+                    "unet_name": tier["unet_name"],
+                },
+                "_meta": {"title": "Load Wan 2.1 VACE 14B GGUF"},
+            }
+        else:
+            wf["1"]["class_type"] = "UNETLoader"
+            wf["1"]["inputs"] = {
+                "unet_name": tier["unet_name"],
+                "weight_dtype": tier["weight_dtype"],
+            }
         wf["4"]["inputs"]["text"] = ch["prompt"]
         wf["5"]["inputs"]["text"] = ch["negative_prompt"]
         wf["6"]["inputs"]["video"] = ctrl_name
